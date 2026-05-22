@@ -37,12 +37,20 @@ class CriticModel(MiniMindForCausalLM):
         outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
         hidden_states = self.model.norm(outputs[0])
         # 使用value_head获取价值估计
+        # 注释：此处输出的是每个时间步的状态价值 V(s_t)，形状 [B, T]
+        # 在训练环节中，我们将从序列最后一个非 pad 的位置抽取 V(s_last) 来计算优势。
         values = self.value_head(hidden_states).squeeze(-1)
         return values
 
 
 def calculate_rewards(prompts, responses, reward_model, reward_tokenizer):
     """整合所有奖励函数计算总奖励"""
+    # --- 奖励构成总览 ---
+    # 1) 格式奖励（reasoning=1 时启用）：匹配 <think>...</think><answer>...</answer> 模板，命中加 0.5。
+    # 2) 标记数量奖励（reasoning=1 时启用）：四个标签各出现一次各加 0.25，总计最多 +1.0。
+    # 3) 模型评分奖励：使用外部 reward_model 对完整 response 打分，并裁剪到 [-3, 3] 防止极值。
+    # 4) 答案片段额外评分（reasoning=1 时启用）：对 <answer>...</answer> 的内容单独评分，
+    #    与整体评分按 0.4 / 0.6 加权融合，以强调答案质量。
     def reasoning_model_reward(rewards):
         # 1. 格式奖励（仅针对训练推理模型时使用）
         pattern = r"^<think>\n.*?\n</think>\n<answer>\n.*?\n</answer>$"
@@ -126,6 +134,9 @@ def ppo_train_epoch(epoch, loader, iters, old_actor_model, ref_model, actor_sche
                        max_length=args.max_seq_len, padding_side="left").to(args.device)  # input_ids: [B, P], attention_mask: [B, P]
         prompt_length = enc.input_ids.shape[1]
 
+        # --- 生成阶段（Actor 策略） ---
+        # DDP 包装下需要通过 .module 访问 generate 方法。
+        # 生成结果 gen_out 形状 [B, P+R]，其中前 P 为提示段，后 R 为模型生成的回应段。
         with torch.no_grad():
             # DDP 模型需要使用 .module 访问 generate 方法
             model_for_gen = actor_model.module if isinstance(actor_model, DistributedDataParallel) else actor_model
@@ -137,18 +148,27 @@ def ppo_train_epoch(epoch, loader, iters, old_actor_model, ref_model, actor_sche
         responses_text = [tokenizer.decode(gen_out[i, prompt_length:], skip_special_tokens=True) for i in range(len(prompts))]
         rewards = calculate_rewards(prompts, responses_text, reward_model, reward_tokenizer)  # [B]
 
+        # --- 掩码与价值抽取 ---
+        # full_mask: 标记非 pad 的有效位置，用于价值网络与 log-prob 计算。
         full_mask = (gen_out != tokenizer.pad_token_id).long()  # [B, P+R]
         values_seq = critic_model(input_ids=gen_out, attention_mask=full_mask)  # [B, P+R]
+        # 通过带权 argmax 找到每条序列中最后一个非 pad 的索引。
         last_indices = (full_mask * torch.arange(full_mask.size(1), device=gen_out.device)).argmax(dim=1)
+        # 取最后有效位置的价值作为 V(s_last)，用于优势估计。
         values = values_seq[torch.arange(values_seq.size(0), device=values_seq.device), last_indices]  # [B]
         advantages = rewards - values.detach()  # [B]
 
         logits = actor_model(input_ids=gen_out, attention_mask=full_mask).logits  # [B, P+R, V]
+        # --- 仅对“回应段”累加 log-prob ---
+        # labels 右移对齐：logits[:, :-1] 与 labels = gen_out[:, 1:]
         labels = gen_out[:, 1:].clone()  # [B, P+R-1]
         logp_tokens = F.log_softmax(logits[:, :-1], dim=-1).gather(2, labels.unsqueeze(-1)).squeeze(-1)  # [B, P+R-1]
+        # resp_mask：从 prompt_length-1 之后开始计入（第一个可预测位置对应 prompt 的末尾）。
         seq_len = gen_out.size(1) - 1
         resp_mask = torch.arange(seq_len, device=gen_out.device).unsqueeze(0) >= prompt_length - 1
+        # final_mask：排除 pad 位置，只在回应段累加对数概率。
         final_mask = resp_mask & (~labels.eq(tokenizer.pad_token_id))  # [B, P+R-1]
+        # actor_logp：对回应段的 token 对数概率求和，得到序列级 log π_θ。
         actor_logp = (logp_tokens * final_mask).sum(dim=1)  # [B]
 
         with torch.no_grad():
@@ -160,13 +180,20 @@ def ppo_train_epoch(epoch, loader, iters, old_actor_model, ref_model, actor_sche
             ref_logp_tokens = F.log_softmax(ref_logits[:, :-1], dim=-1).gather(2, labels.unsqueeze(-1)).squeeze(-1)  # [B, P+R-1]
             ref_logp = (ref_logp_tokens * final_mask).sum(dim=1)  # [B]
 
-        kl = (actor_logp - old_logp).mean()  # scalar
-        kl_ref = (actor_logp - ref_logp).mean()  # scalar
+        # --- KL 与 PPO 目标 ---
+        # 近似 KL(old)：这里将 (actor_logp - old_logp) 的均值作为近似指标，用于监控（不入损失）。
+        # KL(ref)：将 (actor_logp - ref_logp) 的均值作为对参考策略的约束，加入损失，抑制发散。
+        kl = (actor_logp - old_logp).mean()  # scalar（监控）
+        kl_ref = (actor_logp - ref_logp).mean()  # scalar（入损失）
+        # r_t = exp(logπ_θ - logπ_old)，裁剪目标：
+        # L_clip = E[min(r_t A_t, clip(r_t, 1-ε, 1+ε) A_t)]
         ratio = torch.exp(actor_logp - old_logp)  # [B]
         surr1 = ratio * advantages  # [B]
         surr2 = torch.clamp(ratio, 1.0 - args.clip_epsilon, 1.0 + args.clip_epsilon) * advantages  # [B]
         policy_loss = -torch.min(surr1, surr2).mean()  # scalar
+        # 价值回归：L_V = MSE(V(s_last), R)
         value_loss = F.mse_loss(values, rewards)  # scalar
+        # 总损失：L = L_clip + c_vf * L_V + c_kl * KL_ref
         loss = policy_loss + args.vf_coef * value_loss + args.kl_coef * kl_ref  # scalar
         loss.backward()
 
@@ -253,8 +280,8 @@ if __name__ == "__main__":
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=1, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=10, help="模型保存间隔")
-    parser.add_argument('--hidden_size', default=512, type=int, help="隐藏层维度")
-    parser.add_argument('--num_hidden_layers', default=8, type=int, help="隐藏层数量")
+    parser.add_argument('--hidden_size', default=768, type=int, help="隐藏层维度")
+    parser.add_argument('--num_hidden_layers', default=16, type=int, help="隐藏层数量")
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="是否使用MoE架构（0=否，1=是）")
     parser.add_argument('--max_seq_len', default=66, type=int, help="Prompt最大长度")
     parser.add_argument("--max_gen_len", type=int, default=1536, help="生成的最大长度")

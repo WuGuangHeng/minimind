@@ -1,4 +1,25 @@
-model/__pycache__
-out
+# Local editor and Python cache files
+.vscode/
+__pycache__/
+model/__pycache__/
+dataset/__pycache__/
+trainer/__pycache__/
+
+# Build / demo outputs
+out/
 website/
 docs-minimind/
+
+# Training artifacts and large assets
+checkpoints/
+MiniMind2/
+deepctrl-sft-data/
+reward_bench_results/
+dataset/*.jsonl
+dataset/dataset_infos.json
+
+# Optional local environments and logs
+.venv/
+venv/
+env/
+*.log
