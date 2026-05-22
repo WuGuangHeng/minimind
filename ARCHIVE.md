@@ -83,6 +83,29 @@ Example migration flow:
 
 If the artifact is very large or a dataset is repeatedly regenerated, prefer Releases or external storage instead of LFS.
 
+## Recommended Weight Set
+
+If the goal is to archive the project learning path without exploding repository size, keep only the final weights for each stage:
+
+- `MiniMind2/model.safetensors`
+- `checkpoints/pretrain_768.pth`
+- `checkpoints/full_sft_768.pth`
+- `checkpoints/lora_identity_768.pth`
+- `checkpoints/lora_medical_768.pth`
+- `checkpoints/dpo_768.pth`
+- `checkpoints/reason_768.pth`
+- `checkpoints/ppo_actor_768.pth`
+
+Do not keep the `*_resume.pth` files unless you specifically need optimizer state for continuing training. Those files are much larger and are usually not worth archiving for a public GitHub repo.
+
+If you want a lighter archive, the minimum useful set is just:
+
+- `MiniMind2/model.safetensors`
+- `checkpoints/pretrain_768.pth`
+- `checkpoints/full_sft_768.pth`
+- `checkpoints/dpo_768.pth`
+- `checkpoints/reason_768.pth`
+
 ## Ready-To-Run Commands
 
 ### Code-Only Push
